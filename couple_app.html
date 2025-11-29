@@ -1,0 +1,587 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Notre Histoire</title>
+    <!-- Chargement de Tailwind CSS pour le style -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f7f3f8; /* Arrière-plan doux */
+        }
+        .tab-button.active {
+            border-bottom: 3px solid #e91e63; /* Rose éclatant pour l'onglet actif */
+            color: #e91e63;
+        }
+        .advice-card {
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -2px rgba(0, 0, 0, 0.06);
+            transition: transform 0.2s;
+        }
+        .advice-card:hover {
+            transform: translateY(-2px);
+        }
+        .memory-entry {
+            border-left: 4px solid #f06292;
+        }
+        .loading-overlay {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(255, 255, 255, 0.9);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 1000;
+        }
+    </style>
+
+    <!-- PWA Configuration : Ajout du Manifest et du Service Worker -->
+    <link rel="manifest" href="./manifest.json">
+    <script>
+        // Enregistrement du Service Worker
+        if ('serviceWorker' in navigator) {
+            window.addEventListener('load', () => {
+                navigator.serviceWorker.register('./service-worker.js')
+                    .then(reg => console.log('Service Worker enregistré', reg))
+                    .catch(err => console.log('Échec de l\'enregistrement du Service Worker', err));
+            });
+        }
+    </script>
+    <!-- Fin PWA Configuration -->
+
+    <!-- Imports Firebase -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, setPersistence, browserLocalPersistence } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, onSnapshot, collection, query, orderBy, addDoc, getDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        setLogLevel('Debug');
+
+        // Initialisation des variables globales
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app, db, auth, userId = null;
+        let isAuthReady = false;
+        
+        // État de l'application
+        window.appState = {
+            startDate: null,
+            memories: [],
+            isModalOpen: false,
+        };
+
+        const RELATION_DOC_PATH = (uid) => `artifacts/${appId}/users/${uid}/relation_data/config`;
+        const MEMORIES_COLLECTION_PATH = (uid) => `artifacts/${appId}/users/${uid}/memories`;
+
+        /**
+         * Logique de Connexion et Initialisation Firebase
+         */
+        async function initializeFirebase() {
+            try {
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                // Optionnel: Maintenir la persistance de la session
+                await setPersistence(auth, browserLocalPersistence);
+
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                onAuthStateChanged(auth, (user) => {
+                    if (user) {
+                        userId = user.uid;
+                        isAuthReady = true;
+                        document.getElementById('loading').classList.add('hidden');
+                        document.getElementById('user-id-display').textContent = `ID Utilisateur: ${userId}`;
+                        setupListeners(userId);
+                        // Tente de lire l'état pour les cas non liés aux listeners
+                        loadStartDate(userId); 
+                    } else {
+                        isAuthReady = false;
+                        document.getElementById('loading').classList.remove('hidden');
+                        console.error("Authentification échouée ou déconnectée.");
+                    }
+                });
+
+            } catch (error) {
+                console.error("Erreur lors de l'initialisation de Firebase:", error);
+                document.getElementById('loading').innerHTML = '<p class="text-red-500">Erreur de connexion aux services. Vérifiez la console.</p>';
+            }
+        }
+
+        /**
+         * Configuration des écouteurs Firestore (Date de début et Souvenirs)
+         */
+        function setupListeners(uid) {
+            // 1. Écouteur pour la Date de Début de Relation
+            const relationDocRef = doc(db, RELATION_DOC_PATH(uid));
+            onSnapshot(relationDocRef, (docSnap) => {
+                if (docSnap.exists() && docSnap.data().startDate) {
+                    window.appState.startDate = new Date(docSnap.data().startDate);
+                    renderCounter();
+                } else {
+                    window.appState.startDate = null;
+                    renderCounter();
+                }
+            }, (error) => {
+                console.error("Erreur de lecture de la date de début:", error);
+            });
+
+            // 2. Écouteur pour les Souvenirs
+            const memoriesRef = collection(db, MEMORIES_COLLECTION_PATH(uid));
+            // Pour l'affichage, nous devons ordonner par date (ou timestamp)
+            // OnSnapshot est utilisé au lieu d'OrderBy dans la requête, pour trier côté client
+            onSnapshot(memoriesRef, (snapshot) => {
+                const fetchedMemories = [];
+                snapshot.forEach(doc => {
+                    fetchedMemories.push({ id: doc.id, ...doc.data() });
+                });
+                
+                // Tri côté client (du plus récent au plus ancien)
+                window.appState.memories = fetchedMemories.sort((a, b) => {
+                    return new Date(b.date).getTime() - new Date(a.date).getTime();
+                });
+                renderMemories();
+            }, (error) => {
+                console.error("Erreur de lecture des souvenirs:", error);
+            });
+        }
+        
+        /**
+         * Fonctions utilitaires
+         */
+        
+        // Charge la date de début si elle existe
+        async function loadStartDate(uid) {
+            const relationDocRef = doc(db, RELATION_DOC_PATH(uid));
+            const docSnap = await getDoc(relationDocRef);
+            if (docSnap.exists() && docSnap.data().startDate) {
+                window.appState.startDate = new Date(docSnap.data().startDate);
+            } else {
+                window.appState.startDate = null;
+            }
+            renderCounter();
+        }
+
+        // Calcule la durée entre deux dates
+        function calculateDuration(start, end) {
+            if (!start || !end) return null;
+            
+            let diff = end.getTime() - start.getTime();
+            let totalDays = Math.floor(diff / (1000 * 60 * 60 * 24));
+            
+            // Calcul plus précis années/mois/jours
+            let years = end.getFullYear() - start.getFullYear();
+            let months = end.getMonth() - start.getMonth();
+            let days = end.getDate() - start.getDate();
+
+            if (days < 0) {
+                months--;
+                days += new Date(end.getFullYear(), end.getMonth(), 0).getDate();
+            }
+
+            if (months < 0) {
+                years--;
+                months += 12;
+            }
+            
+            return {
+                years,
+                months,
+                days,
+                totalDays
+            };
+        }
+
+        // Formate une date en JJ/MM/AAAA
+        function formatDate(dateString) {
+            const date = new Date(dateString);
+            return date.toLocaleDateString('fr-FR', {
+                year: 'numeric',
+                month: 'long',
+                day: 'numeric'
+            });
+        }
+
+        /**
+         * Gestion des événements (Formulaires et Boutons)
+         */
+
+        // 1. Sauvegarde de la date de début
+        window.saveStartDate = async () => {
+            const input = document.getElementById('start-date-input');
+            const dateValue = input.value;
+            if (!dateValue || !userId) {
+                console.error("Date ou ID utilisateur manquant.");
+                document.getElementById('date-error').textContent = "Veuillez entrer une date valide.";
+                return;
+            }
+
+            try {
+                const relationDocRef = doc(db, RELATION_DOC_PATH(userId));
+                await setDoc(relationDocRef, { startDate: new Date(dateValue).toISOString() }, { merge: true });
+                window.appState.startDate = new Date(dateValue);
+                document.getElementById('date-error').textContent = "";
+                // Le listener onSnapshot se chargera de l'affichage
+            } catch (e) {
+                console.error("Erreur lors de la sauvegarde de la date:", e);
+                document.getElementById('date-error').textContent = "Erreur de sauvegarde. Réessayez.";
+            }
+        };
+
+        // 2. Ajout d'un Souvenir
+        window.addMemory = async () => {
+            const title = document.getElementById('memory-title').value.trim();
+            const story = document.getElementById('memory-story').value.trim();
+            const dateInput = document.getElementById('memory-date').value;
+
+            if (!title || !story || !dateInput || !userId) {
+                document.getElementById('memory-error').textContent = "Veuillez remplir tous les champs.";
+                return;
+            }
+
+            try {
+                const memoriesRef = collection(db, MEMORIES_COLLECTION_PATH(userId));
+                await addDoc(memoriesRef, {
+                    title: title,
+                    story: story,
+                    date: new Date(dateInput).toISOString(),
+                    timestamp: Date.now()
+                });
+                
+                document.getElementById('memory-error').textContent = "Souvenir ajouté avec succès !";
+                document.getElementById('memory-form').reset();
+                window.closeModal();
+                // Le listener onSnapshot se chargera de l'affichage
+            } catch (e) {
+                console.error("Erreur lors de l'ajout du souvenir:", e);
+                document.getElementById('memory-error').textContent = "Erreur lors de l'enregistrement. Réessayez.";
+            }
+        };
+
+        /**
+         * Fonctions de Rendu UI
+         */
+
+        // Affiche le compteur de jours
+        function renderCounter() {
+            const counterDiv = document.getElementById('counter-display');
+            const setterDiv = document.getElementById('start-date-setter');
+
+            if (!window.appState.startDate) {
+                counterDiv.innerHTML = `<p class="text-xl text-gray-600 mb-4">Veuillez entrer la date de début de votre relation pour commencer le décompte.</p>`;
+                setterDiv.classList.remove('hidden');
+                return;
+            }
+
+            setterDiv.classList.add('hidden');
+            const duration = calculateDuration(window.appState.startDate, new Date());
+            
+            if (duration) {
+                const dateDebutFormatee = formatDate(window.appState.startDate);
+                
+                counterDiv.innerHTML = `
+                    <div class="p-6 bg-white rounded-2xl shadow-lg text-center mx-auto max-w-sm">
+                        <p class="text-lg font-medium text-gray-500 mb-2">Notre histoire a commencé le ${dateDebutFormatee}</p>
+                        <h2 class="text-4xl font-extrabold text-[#e91e63] mb-4">
+                            ${duration.totalDays.toLocaleString('fr-FR')} Jours
+                        </h2>
+                        <div class="flex justify-around items-center space-x-2 text-gray-700 font-semibold border-t pt-4 mt-4">
+                            <div class="text-center">
+                                <span class="block text-2xl text-pink-600">${duration.years}</span>
+                                <span class="text-sm">Ans</span>
+                            </div>
+                            <div class="text-center">
+                                <span class="block text-2xl text-pink-600">${duration.months}</span>
+                                <span class="text-sm">Mois</span>
+                            </div>
+                            <div class="text-center">
+                                <span class="block text-2xl text-pink-600">${duration.days}</span>
+                                <span class="text-sm">Jours</span>
+                            </div>
+                        </div>
+                    </div>
+                    <button onclick="document.getElementById('start-date-setter').classList.remove('hidden')" class="mt-4 text-sm text-gray-500 hover:text-[#e91e63]">Modifier la date</button>
+                `;
+            }
+        }
+
+        // Affiche la liste des souvenirs
+        function renderMemories() {
+            const memoriesList = document.getElementById('memories-list');
+            memoriesList.innerHTML = '';
+            
+            if (window.appState.memories.length === 0) {
+                memoriesList.innerHTML = `<p class="text-center text-gray-500 mt-8">Aucun souvenir n'a encore été ajouté. Ajoutez le premier !</p>`;
+                return;
+            }
+
+            window.appState.memories.forEach(memory => {
+                const dateFormatee = formatDate(memory.date);
+                const memoryElement = document.createElement('div');
+                memoryElement.className = 'memory-entry p-4 bg-white rounded-lg shadow-sm mb-4';
+                memoryElement.innerHTML = `
+                    <p class="text-xs font-semibold uppercase text-gray-500 mb-1">${dateFormatee}</p>
+                    <h3 class="text-xl font-bold text-gray-800 mb-2">${memory.title}</h3>
+                    <p class="text-gray-600 whitespace-pre-line">${memory.story}</p>
+                `;
+                memoriesList.appendChild(memoryElement);
+            });
+        }
+        
+        // 3. Logique du contenu statique (Conseils et Astrologie)
+        const activityIdeas = [
+            "Cuisiner un plat que vous n'avez jamais essayé ensemble.",
+            "Faire un marathon de films ou séries à thème.",
+            "Organiser un pique-nique dans un parc ou sur votre balcon.",
+            "Faire une randonnée ou une longue promenade pour parler de l'avenir.",
+            "Visiter un musée ou une exposition que vous ne connaissez pas.",
+            "Écrire chacun une lettre à l'autre sans la lire tout de suite.",
+            "Faire du bénévolat ensemble pour une cause qui vous tient à cœur.",
+            "Soirée jeux de société avec une règle 'pas de disputes' !",
+        ];
+
+        const longTermAdvice = [
+            { title: "La Communication Efficace", text: "Écoutez toujours pour comprendre, pas seulement pour répondre. Utilisez la règle du 'Je ressens...' au lieu du 'Tu fais toujours...' pour désamorcer les conflits." },
+            { title: "Garder l'Étincelle", text: "Ne cessez jamais de vous courtiser. Les petites attentions régulières (un mot doux, un compliment sincère) sont plus importantes que les grands gestes occasionnels." },
+            { title: "Les Objectifs Communs", text: "Parlez de l'avenir régulièrement. Avoir des visions partagées (financières, familiales, de voyage) renforce le lien et vous rappelle que vous êtes une équipe."},
+            { title: "L'Espace Personnel", text: "Respectez l'indépendance de l'autre. Avoir des passions et des amis séparés est sain et donne de la matière à partager quand vous vous retrouvez."},
+        ];
+
+        // Rendu des Idées d'Activités (Module 3)
+        window.renderActivity = () => {
+            const activityDiv = document.getElementById('activity-suggestion');
+            const randomActivity = activityIdeas[Math.floor(Math.random() * activityIdeas.length)];
+            activityDiv.innerHTML = `
+                <p class="text-2xl font-bold text-gray-800">${randomActivity}</p>
+            `;
+        }
+
+        /**
+         * Logique des Modales
+         */
+        window.openModal = () => {
+            document.getElementById('memory-modal').classList.remove('hidden');
+            document.body.classList.add('overflow-hidden');
+            window.appState.isModalOpen = true;
+        };
+
+        window.closeModal = () => {
+            document.getElementById('memory-modal').classList.add('hidden');
+            document.body.classList.remove('overflow-hidden');
+            window.appState.isModalOpen = false;
+        };
+
+        /**
+         * Logique de Navigation par Onglets
+         */
+        window.switchTab = (tabName) => {
+            ['accueil', 'journal', 'conseils'].forEach(name => {
+                const tabContent = document.getElementById(`tab-${name}`);
+                const tabButton = document.getElementById(`btn-${name}`);
+                if (tabContent && tabButton) {
+                    if (name === tabName) {
+                        tabContent.classList.remove('hidden');
+                        tabButton.classList.add('active');
+                        // Charger du contenu spécifique si nécessaire
+                        if (name === 'conseils') {
+                            window.renderActivity();
+                        }
+                    } else {
+                        tabContent.classList.add('hidden');
+                        tabButton.classList.remove('active');
+                    }
+                }
+            });
+        };
+
+        // Démarrage de l'application
+        document.addEventListener('DOMContentLoaded', () => {
+            // Rendu initial du contenu statique
+            const adviceContainer = document.getElementById('advice-container');
+            adviceContainer.innerHTML = longTermAdvice.map(advice => `
+                <div class="advice-card p-4 bg-white rounded-xl mb-4">
+                    <h4 class="font-bold text-[#e91e63]">${advice.title}</h4>
+                    <p class="text-sm text-gray-700">${advice.text}</p>
+                </div>
+            `).join('');
+
+            // Démarrage de Firebase
+            initializeFirebase();
+            
+            // Affichage de l'onglet par défaut
+            window.switchTab('accueil');
+            
+            // Écouteur pour la touche ESC pour fermer la modale
+            document.addEventListener('keydown', (e) => {
+                if (e.key === 'Escape' && window.appState.isModalOpen) {
+                    window.closeModal();
+                }
+            });
+        });
+
+    </script>
+</head>
+<body class="min-h-screen">
+
+    <!-- Écran de chargement/initialisation -->
+    <div id="loading" class="loading-overlay">
+        <div class="text-center">
+            <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-[#e91e63] mb-4"></div>
+            <p class="text-[#e91e63] font-semibold">Connexion à Notre Histoire...</p>
+        </div>
+    </div>
+
+    <!-- Conteneur Principal de l'Application -->
+    <div class="max-w-xl mx-auto bg-white min-h-screen shadow-lg">
+
+        <!-- En-tête de l'application -->
+        <header class="p-4 bg-pink-50 text-center border-b border-pink-200">
+            <h1 class="text-3xl font-extrabold text-[#e91e63]">Notre Histoire 💖</h1>
+        </header>
+
+        <!-- Barre de Navigation par Onglets -->
+        <nav class="flex justify-around bg-white shadow-md sticky top-0 z-10">
+            <button id="btn-accueil" class="tab-button py-3 text-sm font-semibold text-gray-500 w-1/3 transition-colors duration-200" onclick="switchTab('accueil')">
+                Accueil
+            </button>
+            <button id="btn-journal" class="tab-button py-3 text-sm font-semibold text-gray-500 w-1/3 transition-colors duration-200" onclick="switchTab('journal')">
+                Journal
+            </button>
+            <button id="btn-conseils" class="tab-button py-3 text-sm font-semibold text-gray-500 w-1/3 transition-colors duration-200" onclick="switchTab('conseils')">
+                Conseils & Idées
+            </button>
+        </nav>
+
+        <!-- Contenu des Onglets -->
+        <main class="p-4 pt-6">
+
+            <!-- 1. Onglet Accueil (Compteur) -->
+            <section id="tab-accueil" class="hidden">
+                <div class="text-center mb-8">
+                    <h2 class="text-2xl font-bold text-gray-800 mb-6">Compteur de Relation</h2>
+                </div>
+                
+                <div id="counter-display" class="mb-8">
+                    <!-- Le contenu sera rendu par JavaScript -->
+                </div>
+                
+                <!-- Interface pour définir la date de début -->
+                <div id="start-date-setter" class="p-4 bg-pink-100 border border-pink-300 rounded-xl hidden max-w-sm mx-auto">
+                    <label for="start-date-input" class="block text-sm font-medium text-gray-700 mb-2">Date de début de la relation :</label>
+                    <input type="date" id="start-date-input" class="w-full p-2 border border-pink-400 rounded-lg focus:ring-[#e91e63] focus:border-[#e91e63]">
+                    <button onclick="saveStartDate()" class="mt-4 w-full bg-[#e91e63] text-white py-2 rounded-lg font-semibold hover:bg-pink-700 transition">
+                        Sauvegarder la Date
+                    </button>
+                    <p id="date-error" class="text-red-500 text-sm mt-2"></p>
+                </div>
+                
+                <p id="user-id-display" class="mt-8 text-center text-xs text-gray-400"></p>
+            </section>
+
+            <!-- 2. Onglet Journal (Souvenirs) -->
+            <section id="tab-journal" class="hidden">
+                <div class="flex justify-between items-center mb-6">
+                    <h2 class="text-2xl font-bold text-gray-800">Nos Souvenirs</h2>
+                    <button onclick="openModal()" class="bg-[#e91e63] text-white p-2 rounded-full shadow-lg hover:bg-pink-700 transition flex items-center justify-center w-10 h-10">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"></path></svg>
+                    </button>
+                </div>
+
+                <div id="memories-list">
+                    <!-- Les souvenirs seront injectés ici par JavaScript -->
+                </div>
+            </section>
+
+            <!-- 3. Onglet Conseils & Idées -->
+            <section id="tab-conseils" class="hidden">
+                <h2 class="text-2xl font-bold text-gray-800 mb-4">Conseils pour une Relation Durable</h2>
+                
+                <!-- Section Conseils de Longue Durée -->
+                <div id="advice-container" class="mb-8">
+                    <!-- Les cartes de conseils seront injectées ici par JavaScript -->
+                </div>
+
+                <!-- Section Idées d'Activités -->
+                <div class="p-4 bg-purple-100 rounded-xl mb-8 shadow-inner">
+                    <h3 class="text-xl font-bold text-purple-700 mb-3 flex items-center">
+                        <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 10h4.764a2 2 0 011.857 2.153l-2.07 8a2 2 0 01-1.857 1.847H5.071a2 2 0 01-1.857-1.847l-2.07-8A2 2 0 014.236 10H9m14-4a2 2 0 01-2 2H5a2 2 0 01-2-2m0 0V5a2 2 0 012-2h14a2 2 0 012 2v1"></path></svg>
+                        Idée de Rendez-vous !
+                    </h3>
+                    <div id="activity-suggestion" class="text-lg italic text-gray-700 mb-3">
+                        <!-- L'activité sera injectée ici -->
+                    </div>
+                    <button onclick="renderActivity()" class="text-sm text-purple-600 font-semibold hover:underline">
+                        Proposer une autre idée
+                    </button>
+                </div>
+                
+                <!-- Section Astrologie -->
+                <div class="p-4 bg-teal-100 rounded-xl border border-teal-300">
+                    <h3 class="text-xl font-bold text-teal-700 mb-3 flex items-center">
+                        <svg class="w-6 h-6 mr-2" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z"></path></svg>
+                        Astrologie : Gémeaux ♊ & Balance ♎
+                    </h3>
+                    <p class="text-sm text-gray-700 mb-2">
+                        **Le Duo de l'Air :** Votre compatibilité est excellente ! Étant tous deux des signes d'Air, vous partagez l'amour de la communication, de l'intellect et de la vie sociale. La Balance (Vénus) apporte l'harmonie, le Gémeaux (Mercure) la légèreté et la curiosité.
+                    </p>
+                    <div class="space-y-3 mt-4 text-sm">
+                        <div class="p-3 bg-teal-200 rounded-lg">
+                            <strong class="text-teal-800">Conseil pour la Balance (vous) :</strong> Travaillez sur votre indécision. Votre partenaire Gémeaux a besoin de clarté. Exprimez vos désirs et non seulement ce que vous pensez que l'autre veut entendre.
+                        </div>
+                        <div class="p-3 bg-teal-200 rounded-lg">
+                            <strong class="text-teal-800">Conseil pour le Gémeaux (votre copine) :</strong> Canalisez le besoin de variété en explorations communes. Évitez l'ennui en planifiant de nouvelles activités, mais assurez-vous de rester présent et émotionnellement connecté lors des discussions sérieuses.
+                        </div>
+                    </div>
+                </div>
+
+            </section>
+        </main>
+        
+        <!-- Pied de page (Espace vide pour mobile) -->
+        <footer class="h-16"></footer>
+    </div>
+
+    <!-- Modale pour l'ajout d'un Souvenir -->
+    <div id="memory-modal" class="hidden fixed inset-0 bg-gray-900 bg-opacity-75 z-20 flex items-center justify-center p-4" onclick="if(event.target.id === 'memory-modal') closeModal()">
+        <div class="bg-white rounded-2xl w-full max-w-lg p-6 shadow-2xl relative">
+            <button onclick="closeModal()" class="absolute top-3 right-3 text-gray-400 hover:text-gray-600 transition">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+            <h3 class="text-2xl font-bold text-[#e91e63] mb-4">Ajouter un Souvenir</h3>
+            
+            <form id="memory-form" onsubmit="event.preventDefault(); addMemory()">
+                <div class="mb-4">
+                    <label for="memory-title" class="block text-sm font-medium text-gray-700 mb-1">Titre du Souvenir</label>
+                    <input type="text" id="memory-title" class="w-full p-3 border border-gray-300 rounded-lg focus:border-pink-500 focus:ring-pink-500" placeholder="Ex: Notre voyage à Marrakech">
+                </div>
+                <div class="mb-4">
+                    <label for="memory-date" class="block text-sm font-medium text-gray-700 mb-1">Date du Souvenir</label>
+                    <input type="date" id="memory-date" class="w-full p-3 border border-gray-300 rounded-lg focus:border-pink-500 focus:ring-pink-500" value="${new Date().toISOString().substring(0, 10)}">
+                </div>
+                <div class="mb-4">
+                    <label for="memory-story" class="block text-sm font-medium text-gray-700 mb-1">Notre Histoire</label>
+                    <textarea id="memory-story" rows="5" class="w-full p-3 border border-gray-300 rounded-lg focus:border-pink-500 focus:ring-pink-500" placeholder="Racontez les détails de ce moment..."></textarea>
+                </div>
+                <p id="memory-error" class="text-red-500 text-sm mb-4"></p>
+                <button type="submit" class="w-full bg-[#e91e63] text-white py-3 rounded-xl font-semibold hover:bg-pink-700 transition">
+                    Enregistrer le Souvenir
+                </button>
+            </form>
+        </div>
+    </div>
+</body>
+</html>
+
